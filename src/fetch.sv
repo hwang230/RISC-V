@@ -5,7 +5,8 @@ module fetch #(
     parameter int ADDR_WIDTH = 32,
     parameter int DATA_WIDTH = 32,
     parameter int BHT_ENTRIES = 256,
-    parameter int INSTR_QUEUE_DEPTH = 4
+    parameter int INSTR_QUEUE_DEPTH = 4,
+    parameter bit REGISTER_BHT_UPDATE = 1'b0
 )(
     input logic clk,
     input logic rst_n, 
@@ -21,8 +22,12 @@ module fetch #(
     input logic [ADDR_WIDTH-1:0] branch_update_pc,
     input logic branch_update_taken,
 
-    // Decode consumes the queue head on this edge.
+    // Decode consumes the queue head on this edge. consume_second extends
+    // the legacy scalar interface to two-wide dispatch: it consumes the
+    // instruction after instr as well. Keep consume as lane zero so existing
+    // in-order instantiations need no changes.
     input logic consume,
+    input logic consume_second,
 
     // CPU-side L1I request/response interface. Keep i_read asserted while
     // i_waitrequest is high; the instruction is returned when it goes low.
@@ -37,7 +42,12 @@ module fetch #(
     // PC associated with the instruction currently held in instr.
     output logic [ADDR_WIDTH-1:0] instr_pc,
     // Direction predicted when the instruction response was accepted.
-    output logic instr_pred_taken
+    output logic instr_pred_taken,
+    // Optional second queue head for two-wide dispatch.
+    output logic [31:0] instr_second,
+    output logic instr_second_valid,
+    output logic [ADDR_WIDTH-1:0] instr_second_pc,
+    output logic instr_second_pred_taken
 ); 
     localparam int BYTE_OFFSET_BITS = $clog2(DATA_WIDTH / 8);
     localparam int INSTR_LANE_BITS = (DATA_WIDTH > 32) ? $clog2(DATA_WIDTH / 32) : 1;
@@ -59,9 +69,13 @@ module fetch #(
     logic request_pending;
     logic enqueue_response;
     logic dequeue_instruction;
+    logic [1:0] dequeue_count;
+    logic [QUEUE_PTR_BITS-1:0] queue_head_after_dequeue;
     logic [1:0] bht [0:BHT_ENTRIES-1];
     logic [BHT_INDEX_BITS-1:0] bht_index;
     logic [BHT_INDEX_BITS-1:0] branch_update_index;
+    logic bht_write_valid, bht_write_taken;
+    logic [BHT_INDEX_BITS-1:0] bht_write_index;
     logic [31:0] branch_imm32;
     logic [ADDR_WIDTH-1:0] branch_imm;
     logic [ADDR_WIDTH-1:0] predicted_target;
@@ -104,12 +118,31 @@ module fetch #(
     assign bht_index = pc[BHT_INDEX_BITS+1:2];
     assign branch_update_index = branch_update_pc[BHT_INDEX_BITS+1:2];
 
+    if (REGISTER_BHT_UPDATE) begin : g_registered_bht_update
+        always_ff @(posedge clk) begin
+            bht_write_valid <= rst_n && branch_update_valid;
+            bht_write_index <= branch_update_index;
+            bht_write_taken <= branch_update_taken;
+        end
+    end else begin : g_direct_bht_update
+        assign bht_write_valid = branch_update_valid;
+        assign bht_write_index = branch_update_index;
+        assign bht_write_taken = branch_update_taken;
+    end
+
     assign queue_empty = (queue_count == '0);
     assign queue_full = (queue_count == QUEUE_COUNT_BITS'(INSTR_QUEUE_DEPTH));
     assign instr_valid = !queue_empty;
     assign instr = queue_empty ? '0 : instr_queue[queue_head];
     assign instr_pc = queue_empty ? '0 : pc_queue[queue_head];
     assign instr_pred_taken = queue_empty ? 1'b0 : pred_queue[queue_head];
+    assign instr_second_valid = (queue_count >= QUEUE_COUNT_BITS'(2));
+    assign instr_second = instr_second_valid ?
+                          instr_queue[next_queue_ptr(queue_head)] : '0;
+    assign instr_second_pc = instr_second_valid ?
+                             pc_queue[next_queue_ptr(queue_head)] : '0;
+    assign instr_second_pred_taken = instr_second_valid ?
+                                     pred_queue[next_queue_ptr(queue_head)] : 1'b0;
 
     // Keep an issued request asserted until its response is available. A
     // response may be accepted immediately for zero-latency memories, or
@@ -118,6 +151,19 @@ module fetch #(
                     (request_pending || (!stall && !queue_full));
     assign enqueue_response = i_read && !i_waitrequest && !discard_response && !jump_en;
     assign dequeue_instruction = consume && !queue_empty && !jump_en;
+    always_comb begin
+        dequeue_count = 2'd0;
+        if (dequeue_instruction) begin
+            dequeue_count = 2'd1;
+            if (consume_second && (queue_count >= QUEUE_COUNT_BITS'(2)))
+                dequeue_count = 2'd2;
+        end
+        queue_head_after_dequeue = queue_head;
+        if (dequeue_count != 0)
+            queue_head_after_dequeue = next_queue_ptr(queue_head);
+        if (dequeue_count == 2)
+            queue_head_after_dequeue = next_queue_ptr(queue_head_after_dequeue);
+    end
 
     // Decode only valid B-type branch encodings in fetch. The branch target
     // is available directly from the instruction, so a BTB is not needed for
@@ -151,9 +197,8 @@ module fetch #(
         always_ff @(posedge clk) begin
             if (!rst_n) begin
                 bht[entry] <= 2'b00; // strongly not taken
-            end else if (branch_update_valid &&
-                         branch_update_index == BHT_INDEX_BITS'(entry)) begin
-                if (branch_update_taken) begin
+            end else if (bht_write_valid && bht_write_index == BHT_INDEX_BITS'(entry)) begin
+                if (bht_write_taken) begin
                     if (bht[entry] != 2'b11)
                         bht[entry] <= bht[entry] + 2'b01;
                 end else if (bht[entry] != 2'b00) begin
@@ -212,12 +257,15 @@ module fetch #(
                     queue_tail <= next_queue_ptr(queue_tail);
                 end
 
-                if (dequeue_instruction)
-                    queue_head <= next_queue_ptr(queue_head);
+                if (dequeue_count != 0)
+                    queue_head <= queue_head_after_dequeue;
 
-                case ({enqueue_response, dequeue_instruction})
-                    2'b10: queue_count <= queue_count + 1'b1;
-                    2'b01: queue_count <= queue_count - 1'b1;
+                case ({enqueue_response, dequeue_count})
+                    3'b100: queue_count <= queue_count + 1'b1;
+                    3'b001: queue_count <= queue_count - 1'b1;
+                    3'b010: queue_count <= queue_count - 2'd2;
+                    3'b101: queue_count <= queue_count;
+                    3'b110: queue_count <= queue_count - 1'b1;
                     default: begin end
                 endcase
             end

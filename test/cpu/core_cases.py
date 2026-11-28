@@ -51,6 +51,10 @@ def cases():
     for op in ('slli','srli','srai'): math += [f'{op} x4,x1,31']
     math += ['mac x3,x1,x2', 'mac x3,x2,x2', 'sw x3,0(x20)', 'lw x3,0(x20)',
              'mac x3,x2,x2', 'add x5,x3,x2', 'sw x3,4(x20)', 'lui x1,0x80000', 'addi x2,x0,-1']
+    # Exercise the signed top bit of the multiplier as well as the unsigned
+    # high-half variants with the same bit patterns.
+    math += ['mulh x4,x1,x2', 'mulh x4,x5,x1', 'mulh x4,x1,x1',
+             'mulhsu x4,x1,x2', 'mulhu x4,x2,x2']
     for op in ('div','rem','divu','remu'): math += [f'{op} x4,x1,x2',f'{op} x4,x1,x0']
     math += ['done: jal x0,done']
     yield 'multiply_mac', '\n'.join(math)

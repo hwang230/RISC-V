@@ -6,7 +6,7 @@ module tb_core_directed;
     import cpu_pkg::*;
     logic clk=0, rst_n=0;
     always #5 clk=~clk;
-    core dut(.clk(clk),.rst_n(rst_n));
+    core #(.REGISTER_EXECUTE_OPERANDS(1'b0)) dut(.clk(clk),.rst_n(rst_n));
     int checks=0;
 
     task automatic check(input bit condition,input string message);
@@ -241,11 +241,18 @@ module tb_core_directed;
             dut.id_ex_alu_op=(kind>=2) ? ALU_BEQ : ALU_ADD;
             dut.id_ex_rs1_val=32'h201; dut.id_ex_rs2_val=(kind==3) ? 32'h202 : 32'h201;
             if (kind==1) dut.id_ex_rs2_val=0;
+            inject_instruction(32'h0020a023,32'h104); // sw x2,0(x1)
             #1;
             check(dut.jump_en==(kind!=3),"redirect condition");
             if (kind!=3) check(dut.jump_target==((kind==1)?32'h200:32'he0),"redirect target");
             tick();
-            if (kind!=3) check(!dut.id_ex_valid && dut.ex_mem_valid && dut.id_ex_rd==0,"flush younger only");
+            if (kind!=3) begin
+                check(dut.redirect_pending && dut.id_ex_valid && dut.ex_mem_valid,
+                      "redirect registered while younger store decodes");
+                tick();
+                check(!dut.id_ex_valid && !dut.ex_mem_valid && dut.mem_wb_valid && !dut.d_write,
+                      "redirect kills younger store and preserves resolving instruction");
+            end
         end
         clear_pipeline();
         inject_two_instructions(32'h00100093,32'h34,32'h00200113,32'h38);

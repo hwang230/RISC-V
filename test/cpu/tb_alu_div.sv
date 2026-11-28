@@ -1,4 +1,7 @@
-module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic done);
+module tb_alu_div_width #(
+    parameter int unsigned DATA_WIDTH = 32,
+    parameter bit ITERATIVE = 1'b0
+)(output logic done);
     timeunit 1ns;
     timeprecision 1ps;
 
@@ -21,7 +24,11 @@ module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic d
     logic stream_signed [0:STREAM_COUNT-1];
     logic stream_remainder [0:STREAM_COUNT-1];
 
-    alu_div #(.DATA_WIDTH(DATA_WIDTH), .TAG_WIDTH(TAG_WIDTH)) dut (.*);
+    if (ITERATIVE) begin : g_iterative
+        alu_div_iterative #(.DATA_WIDTH(DATA_WIDTH), .TAG_WIDTH(TAG_WIDTH)) dut (.*);
+    end else begin : g_pipelined
+        alu_div #(.DATA_WIDTH(DATA_WIDTH), .TAG_WIDTH(TAG_WIDTH)) dut (.*);
+    end
 
     function automatic logic [DATA_WIDTH-1:0] reference_result(
         input logic [DATA_WIDTH-1:0] dividend,
@@ -81,6 +88,7 @@ module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic d
 
     initial begin : run_tests
         int sent, pushed, popped, cycle;
+        bit response_stalled;
         logic [DATA_WIDTH-1:0] random_a, random_b;
         done = 1'b0;
         req_valid = 1'b0;
@@ -116,13 +124,13 @@ module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic d
             send_and_check(DATA_WIDTH'(32'hffff_ffff), DATA_WIDTH'(32'd10), 1'b0, 1'b1, 8'h0d);
         end
 
-        // Sustain one request per cycle. A short response pause checks that
-        // backpressure propagates through the elastic pipeline without
-        // changing response data or tags.
+        // Keep a request available every cycle and pause response acceptance
+        // to check that response valid, data, and tag hold under backpressure.
         sent = 0;
         pushed = 0;
         popped = 0;
         cycle = 0;
+        response_stalled = 0;
         while (popped < STREAM_COUNT) begin
             @(negedge clk);
             req_valid = sent < STREAM_COUNT;
@@ -131,19 +139,26 @@ module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic d
             req_signed = req_valid ? stream_signed[sent] : 1'b0;
             req_remainder = req_valid ? stream_remainder[sent] : 1'b0;
             req_tag = TAG_WIDTH'(sent);
-            resp_ready = !((cycle >= 48) && (cycle < 54));
+            resp_ready = !(ITERATIVE && cycle < DATA_WIDTH+3) &&
+                         !((cycle >= 48) && (cycle < 54));
             random_a = req_dividend;
             random_b = req_divisor;
 
             @(posedge clk);
-            if (resp_valid && resp_ready) begin
+            if (response_stalled && !resp_valid)
+                $fatal(1, "divider lost a stalled response");
+            if (ITERATIVE && pushed != popped && req_ready)
+                $fatal(1, "iterative divider accepted overlapping requests");
+            if (resp_valid) begin
                 if (resp_tag !== expected_tag[popped] ||
                     resp_result !== expected[popped])
                     $fatal(1, "divider stream width=%0d response=%0d tag=%h got=%h expected tag=%h value=%h",
                            DATA_WIDTH, popped, resp_tag, resp_result,
                            expected_tag[popped], expected[popped]);
-                popped++;
+                if (resp_ready)
+                    popped++;
             end
+            response_stalled = resp_valid && !resp_ready;
             if (req_valid && req_ready) begin
                 expected[pushed] = reference_result(random_a, random_b,
                                                     req_signed, req_remainder);
@@ -178,20 +193,27 @@ module tb_alu_div_width #(parameter int unsigned DATA_WIDTH = 32)(output logic d
         send_and_check(DATA_WIDTH'(22), DATA_WIDTH'(7), 1'b0, 1'b1, 8'he2);
 
         done = 1'b1;
-        $display("PASS: tb_alu_div width=%0d (%0d streamed requests)", DATA_WIDTH, STREAM_COUNT);
+        $display("PASS: tb_alu_div width=%0d iterative=%0b (%0d streamed requests)",
+                 DATA_WIDTH, ITERATIVE, STREAM_COUNT);
     end
 endmodule
 
 module tb_alu_div(output logic done);
     logic done2, done8, done32, done64;
+    logic iter_done2, iter_done8, iter_done32, iter_done64;
     tb_alu_div_width #(.DATA_WIDTH(2)) width2(.done(done2));
     tb_alu_div_width #(.DATA_WIDTH(8)) width8(.done(done8));
     tb_alu_div_width #(.DATA_WIDTH(32)) width32(.done(done32));
     tb_alu_div_width #(.DATA_WIDTH(64)) width64(.done(done64));
+    tb_alu_div_width #(.DATA_WIDTH(2), .ITERATIVE(1)) iter2(.done(iter_done2));
+    tb_alu_div_width #(.DATA_WIDTH(8), .ITERATIVE(1)) iter8(.done(iter_done8));
+    tb_alu_div_width #(.DATA_WIDTH(32), .ITERATIVE(1)) iter32(.done(iter_done32));
+    tb_alu_div_width #(.DATA_WIDTH(64), .ITERATIVE(1)) iter64(.done(iter_done64));
     initial begin
         done = 1'b0;
-        wait (done2 && done8 && done32 && done64);
+        wait (done2 && done8 && done32 && done64 &&
+              iter_done2 && iter_done8 && iter_done32 && iter_done64);
         done = 1'b1;
-        $display("PASS: tb_alu_div (2/8/32/64-bit pipelined dividers)");
+        $display("PASS: tb_alu_div (2/8/32/64-bit pipelined and iterative dividers)");
     end
 endmodule

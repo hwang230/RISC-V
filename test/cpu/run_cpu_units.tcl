@@ -39,6 +39,7 @@ set benches [list \
 
 set sources [list \
     [file join $src_dir alu alu.sv] \
+    [file join $src_dir alu alu_div_iterative.sv] \
     [file join $src_dir fetch.sv] \
     [file join $src_dir imm_gen.sv] \
     [file join $src_dir regfile.sv]]

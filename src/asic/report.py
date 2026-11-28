@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize real ORFS results and fail when the requested stage is incomplete.
-
-Post-CTS parasitics are estimated from placement, not extracted routing.
-"""
+"""Summarize ORFS results and fail when the requested stage is incomplete."""
 import argparse
 import json
 from pathlib import Path
@@ -10,12 +7,23 @@ import re
 import sys
 
 
+def read_clock_period(sdc):
+    period = re.search(r'^create_clock\b[^\n]*[ \t]-period[ \t]+([\d.]+)',
+                       sdc.read_text(), re.MULTILINE)
+    return float(period[1]) if period else None
+
+
 def summarize(work, design, stage):
     logs = work / 'logs/nangate45' / design / 'base'
     reports = work / 'reports/nangate45' / design / 'base'
+    results = work / 'results/nangate45' / design / 'base'
+    sdc = results / '1_synth.sdc'
+    clock_period_ns = read_clock_period(sdc) if sdc.is_file() else None
+    timing_basis = {'synth': 'synthesis only', 'cts': 'post-CTS estimated placement parasitics',
+                    'finish': 'post-route extracted parasitics'}
     result = {'design': design, 'stage': stage, 'work': str(work),
-              'timing_basis': 'post-CTS estimated placement parasitics; not signoff',
-              'clock_period_ns': 10, 'minimum_input_delay_ns': 0,
+              'timing_basis': timing_basis[stage],
+              'clock_period_ns': clock_period_ns, 'minimum_input_delay_ns': 0,
               'cores': 4, 'hold_repair_enabled': True}
     synth = json.loads((logs / '1_synth.json').read_text())
     result['synthesis'] = {
@@ -51,25 +59,51 @@ def summarize(work, design, stage):
     errors = []
     if result['synthesis']['errors']:
         errors.append('synthesis reported errors')
-    if stage == 'cts':
-        cts = json.loads((logs / '4_1_cts.json').read_text())
+    if stage in ('cts', 'finish'):
+        metrics_file = '4_1_cts.json' if stage == 'cts' else '6_report.json'
+        metrics = json.loads((logs / metrics_file).read_text())
         keys = {
-            'area_um2': 'cts__design__instance__area',
-            'cell_count': 'cts__design__instance__count',
-            'setup_slack_ns': 'cts__timing__setup__ws',
-            'hold_slack_ns': 'cts__timing__hold__ws',
-            'setup_tns_ns': 'cts__timing__setup__tns',
-            'hold_tns_ns': 'cts__timing__hold__tns',
-            'setup_violations': 'cts__timing__drv__setup_violation_count',
-            'hold_violations': 'cts__timing__drv__hold_violation_count',
+            'area_um2': 'design__instance__area',
+            'cell_count': 'design__instance__count',
+            'setup_slack_ns': 'timing__setup__ws',
+            'hold_slack_ns': 'timing__hold__ws',
+            'setup_tns_ns': 'timing__setup__tns',
+            'hold_tns_ns': 'timing__hold__tns',
+            'setup_violations': 'timing__drv__setup_violation_count',
+            'hold_violations': 'timing__drv__hold_violation_count',
         }
-        result['cts'] = {name: cts[key] for name, key in keys.items()}
-        result['cts']['hold_buffers'] = cts.get('cts__design__instance__count__hold_buffer', 0)
+        timing = {name: metrics[f'{stage}__{key}'] for name, key in keys.items()}
+        result[stage] = timing
         for kind in ('setup', 'hold'):
-            if result['cts'][f'{kind}_slack_ns'] < 0 or result['cts'][f'{kind}_tns_ns'] < 0 or result['cts'][f'{kind}_violations']:
+            if timing[f'{kind}_slack_ns'] < 0 or timing[f'{kind}_tns_ns'] < 0 or timing[f'{kind}_violations']:
                 errors.append(f'{kind} timing failed')
+    if stage == 'cts':
+        result['cts']['hold_buffers'] = metrics.get('cts__design__instance__count__hold_buffer', 0)
         result['cts_report'] = str(reports / '4_cts_final.rpt')
         result['backend_paths_report'] = str(reports / '4_cts_backend_paths.rpt')
+    elif stage == 'finish':
+        route = json.loads((logs / '5_2_route.json').read_text())
+        finish_period = read_clock_period(results / '6_final.sdc')
+        timing.update(
+            clock_period_ns=finish_period,
+            stdcell_area_um2=metrics['finish__design__instance__area__stdcell'],
+            die_area_um2=metrics['finish__design__die__area'],
+            route_drc_errors=route['detailedroute__route__drc_errors'],
+            antenna_violations=route['detailedroute__antenna__violating__nets'],
+            max_slew_violations=metrics['finish__timing__drv__max_slew'],
+            max_cap_violations=metrics['finish__timing__drv__max_cap'],
+        )
+        for key in ('route_drc_errors', 'antenna_violations', 'max_slew_violations', 'max_cap_violations'):
+            if timing[key]:
+                errors.append(f'{key} is nonzero')
+        spef = results / '6_final.spef'
+        if not spef.is_file() or not spef.stat().st_size:
+            errors.append('final extracted SPEF is missing or empty')
+        if metrics['finish__flow__errors__count']:
+            errors.append('finish reported errors')
+        if finish_period is None or finish_period != clock_period_ns:
+            errors.append('final clock period is missing or differs from synthesis')
+        result['finish_report'] = str(reports / '6_finish.rpt')
     result['acceptance_errors'] = errors
     result['accepted'] = not errors
     return result
@@ -79,7 +113,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--design', default='riscv_ooo')
-    parser.add_argument('--stage', choices=('synth', 'cts'), default='cts')
+    parser.add_argument('--stage', choices=('synth', 'cts', 'finish'), default='cts')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     try:

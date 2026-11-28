@@ -17,6 +17,7 @@ module tb_fetch #(
     logic [ADDR_WIDTH-1:0] branch_update_pc;
     logic branch_update_taken;
     logic consume;
+    logic consume_second;
     logic i_read;
     logic [ADDR_WIDTH-1:0] i_addr;
     logic [DATA_WIDTH-1:0] i_data;
@@ -25,6 +26,10 @@ module tb_fetch #(
     logic instr_valid;
     logic [ADDR_WIDTH-1:0] instr_pc;
     logic instr_pred_taken;
+    logic [31:0] instr_second;
+    logic instr_second_valid;
+    logic [ADDR_WIDTH-1:0] instr_second_pc;
+    logic instr_second_pred_taken;
     logic [ADDR_WIDTH-1:0] expected_pc;
     logic [31:0] expected_instruction;
 
@@ -141,6 +146,7 @@ module tb_fetch #(
         branch_update_pc = '0;
         branch_update_taken = 1'b0;
         consume = 1'b0;
+        consume_second = 1'b0;
         i_data = '0;
         i_waitrequest = 1'b1;
         expected_pc = '0;
@@ -223,6 +229,26 @@ module tb_fetch #(
 
         expected_instruction = 32'h00c0_0113;
         check_response(jump_target, expected_instruction, jump_target + 4);
+
+        // Two adjacent responses must be visible as two ordered heads and
+        // drain atomically when both dispatch lanes accept them.
+        i_waitrequest = 1'b0;
+        i_data = response_for_pc(jump_target + 4, 32'h1111_0001);
+        tick();
+        i_data = response_for_pc(jump_target + 8, 32'h2222_0002);
+        tick();
+        if (!instr_valid || !instr_second_valid ||
+            instr !== 32'h1111_0001 || instr_pc !== jump_target + 4 ||
+            instr_second !== 32'h2222_0002 || instr_second_pc !== jump_target + 8)
+            $fatal(1, "fetch ADDR_WIDTH=%0d DATA_WIDTH=%0d: dual heads were not ordered correctly", ADDR_WIDTH, DATA_WIDTH);
+        consume = 1'b1;
+        consume_second = 1'b1;
+        i_waitrequest = 1'b1;
+        tick();
+        consume = 1'b0;
+        consume_second = 1'b0;
+        if (instr_valid || instr_second_valid)
+            $fatal(1, "fetch ADDR_WIDTH=%0d DATA_WIDTH=%0d: dual consume did not drain both entries", ADDR_WIDTH, DATA_WIDTH);
 
         // Reset with a request pending to verify the PC returns to the reset
         // vector and no stale instruction remains valid.

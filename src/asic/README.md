@@ -35,12 +35,19 @@ synthesis warning messages, CTS area/cell count, setup/hold slack and TNS, and
 inserted hold buffers. `report.py` exits unsuccessfully for missing evidence or
 negative setup/hold slack/TNS or reported timing violations. `--stage synth`
 collects only synthesis evidence and does not claim timing acceptance.
+Use `--stage finish` with a routed run to check extracted setup and hold,
+electrical limits, routing DRC, and antenna results.
 
-Both designs use 10ns clocks, 1ns maximum input/output delays, 0ns minimum
-input/output delays, 0.2ns setup uncertainty, 0.1ns hold uncertainty, 0.1ns input
-and clock transitions, and provisional 5fF output loads. Hold repair remains
-enabled. There are no false-path or multicycle exceptions; synchronous reset
-is timed. OOO `4_cts_backend_paths.rpt` includes paths through scheduler,
+The in-order design targets 800 MHz (1.25 ns) with 0.2 ns maximum input and
+output delays. Logic connected to this core must meet that interface budget.
+The in-order ASIC config uses the registered data-memory response and captures
+forwarded operands in ID/EX before execution.
+The out-of-order design targets 1 GHz (1 ns) with 1 ns maximum input/output
+delays. Both use 0 ns minimum input/output delays, 0.2 ns setup uncertainty,
+0.1 ns hold uncertainty, 0.1 ns input and clock transitions, and provisional
+5 fF output loads. Hold repair
+remains enabled. The flow times synchronous reset with no false-path or
+multicycle exceptions. OOO `4_cts_backend_paths.rpt` includes paths through scheduler,
 physical-register-file, multiplier, rename and ROB cells as well as global
 worst setup/hold paths.
 
