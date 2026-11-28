@@ -11,7 +11,8 @@
 `endif
 `endif
 
-// Single-dispatch, single-issue, single-retirement RV32IM/Zicsr backend.
+// Two-wide dispatch/retirement and distinct-unit dual issue RV32IM/Zicsr backend.
+// Execution units and writeback remain shared; memory is strictly head-only.
 // Execution is out of order; all irreversible effects occur at the ROB head.
 module ooo_core #(
     parameter int DATA_WIDTH = 32,
@@ -45,7 +46,20 @@ module ooo_core #(
     output logic [3:0] retire_mem_strb,
     output logic retire_trap,
     output logic [31:0] retire_cause,
-    output logic [31:0] retire_tval
+    output logic [31:0] retire_tval,
+    output logic retire_valid2,
+    output logic [31:0] retire_pc2,
+    output logic [31:0] retire_instr2,
+    output logic retire_rd_we2,
+    output logic [4:0] retire_rd2,
+    output logic [31:0] retire_rd_data2,
+    output logic retire_mem_we2,
+    output logic [31:0] retire_mem_addr2,
+    output logic [31:0] retire_mem_data2,
+    output logic [3:0] retire_mem_strb2,
+    output logic retire_trap2,
+    output logic [31:0] retire_cause2,
+    output logic [31:0] retire_tval2
 `ifdef CORE_ASIC_SYNTH
     , output logic i_read
     , output logic [ADDR_WIDTH-1:0] i_addr
@@ -155,9 +169,15 @@ module ooo_core #(
         return 3;
     endfunction
 
-    logic [31:0] instr, instr_pc;
-    logic instr_valid, instr_pred_taken;
-    logic dispatch_fire, issue_fire, wb_valid;
+    logic [31:0] instr, instr_pc, instr_second, instr_second_pc;
+    logic instr_valid, instr_pred_taken, instr_second_valid, instr_second_pred_taken;
+    logic dispatch_fire, dispatch_fire2, issue_fire, issue_fire2, wb_valid;
+    logic [RW-1:0] issue_rob2, rob_head2, rob_tail2;
+    logic [1:0] issue_unit2, dispatch_count, retire_count;
+    assign rob_head2 = next_rob(rob_head);
+    assign rob_tail2 = next_rob(rob_tail);
+    assign dispatch_count = {1'b0,dispatch_fire}+{1'b0,dispatch_fire2};
+    assign retire_count = {1'b0,retire_valid}+{1'b0,retire_valid2};
     logic [RW-1:0] issue_rob, wb_rob;
     logic [1:0] issue_unit;
     logic recovering, recover_event, flush_backend;
@@ -175,9 +195,12 @@ module ooo_core #(
         .jump_en(jump_en), .jump_target(jump_target),
         .branch_update_valid(branch_update_valid), .branch_update_pc(retire_pc),
         .branch_update_taken(rob[rob_head].taken), .consume(dispatch_fire),
+        .consume_second(dispatch_fire2),
         .i_read(i_read), .i_addr(i_addr), .i_data(i_data),
         .i_waitrequest(i_waitrequest), .instr(instr), .instr_valid(instr_valid),
-        .instr_pc(instr_pc), .instr_pred_taken(instr_pred_taken)
+        .instr_pc(instr_pc), .instr_pred_taken(instr_pred_taken),
+        .instr_second(instr_second), .instr_second_valid(instr_second_valid),
+        .instr_second_pc(instr_second_pc), .instr_second_pred_taken(instr_second_pred_taken)
     );
 
     alu_op_e dec_op;
@@ -200,6 +223,37 @@ module ooo_core #(
         .cur_id_mem_unsigned(dec_unsigned), .cur_id_illegal_instr(dec_illegal)
     );
     imm_gen u_imm_gen (.instr(instr), .imm_type(dec_imm_type), .imm_out(dec_imm));
+
+    alu_op_e dec_op2;
+    imm_src_e dec_imm_type2;
+    logic dec_load2, dec_store2, dec_write2, dec_src_imm2, dec_src_pc2;
+    logic dec_branch2, dec_jump2, dec_jalr2, dec_rs12, dec_rs22, dec_rs32;
+    logic dec_unsigned2, dec_illegal2;
+    logic [1:0] dec_size2, decoded_unit2;
+    logic [31:0] dec_imm2;
+    logic second_dispatch_safe;
+    decoder u_decoder2 (
+        .cur_opcode(opcode_e'(instr_second[6:0])), .cur_funct3(instr_second[14:12]),
+        .cur_funct7(instr_second[31:25]), .cur_id_alu_op(dec_op2),
+        .cur_id_mem_read(dec_load2), .cur_id_mem_write(dec_store2),
+        .cur_id_reg_write(dec_write2), .cur_id_mem_to_reg_write(),
+        .cur_id_alu_src_imm(dec_src_imm2), .cur_id_alu_src_pc(dec_src_pc2),
+        .cur_id_branch(dec_branch2), .cur_id_jump(dec_jump2), .cur_id_jalr(dec_jalr2),
+        .cur_id_uses_rs1(dec_rs12), .cur_id_uses_rs2(dec_rs22),
+        .cur_id_uses_rd_old(dec_rs32), .cur_id_imm_type(dec_imm_type2),
+        .cur_id_wb_sel(), .cur_id_mem_size(dec_size2),
+        .cur_id_mem_unsigned(dec_unsigned2), .cur_id_illegal_instr(dec_illegal2)
+    );
+    imm_gen u_imm_gen2 (.instr(instr_second), .imm_type(dec_imm_type2), .imm_out(dec_imm2));
+    always_comb begin
+        decoded_unit2 = 0;
+        if (dec_op2 inside {ALU_MUL,ALU_MULH,ALU_MULHSU,ALU_MULHU,ALU_MAC}) decoded_unit2=1;
+        if (dec_op2 inside {ALU_DIV,ALU_DIVU,ALU_REM,ALU_REMU}) decoded_unit2=2;
+        if (dec_load2 || dec_store2) decoded_unit2=3;
+        second_dispatch_safe = !dec_illegal2 && !dec_branch2 && !dec_jump2 &&
+            instr_second[6:0] != 7'h73 && instr_second[6:0] != 7'h0f &&
+            instr_second_pc[1:0] == 0;
+    end
 
     logic decoded_exception, decoded_write, decoded_rs1, decoded_csr;
     logic decoded_mret, decoded_serial;
@@ -255,28 +309,51 @@ module ooo_core #(
     end
 
     logic [PW-1:0] allocated_phys, dispatch_src1, dispatch_src2, dispatch_src3;
-    logic free_found;
-    integer dispatch_slot;
+    logic [PW-1:0] allocated_phys2, dispatch_src12, dispatch_src22, dispatch_src32;
+    logic [PW-1:0] dispatch_old_pdst2;
+    logic free_found, free_found2, dispatch_writes, dispatch_writes2;
+    integer dispatch_slot, dispatch_slot2;
     always_comb begin
-        allocated_phys = 0;
-        free_found = 0;
-        for (int p=1; p<PHYS_REGS; p++)
+        dispatch_writes = decoded_write && instr[11:7] != 0;
+        dispatch_writes2 = dec_write2 && instr_second[11:7] != 0;
+        allocated_phys=0; free_found=0;
+        allocated_phys2=0; free_found2=0;
+        for (int p=1;p<PHYS_REGS;p++) begin
             if (free_bitmap[p] && !free_found) begin
-                allocated_phys = PW'(p);
-                free_found = 1;
+                allocated_phys=PW'(p); free_found=1;
             end
-        dispatch_slot = -1;
-        for (int q=0; q<IQ_ENTRIES; q++)
-            if (queue_unit(q) == int'(decoded_unit) && !iq[q].valid && dispatch_slot < 0)
-                dispatch_slot = q;
-        // Capture every source, including MAC's old destination, before rename.
-        dispatch_src1 = decoded_rs1 ? speculative_map[instr[19:15]] : PW'(0);
-        dispatch_src2 = dec_rs2 ? speculative_map[instr[24:20]] : PW'(0);
-        dispatch_src3 = dec_rs3 ? speculative_map[instr[11:7]] : PW'(0);
+        end
+        for (int p=1;p<PHYS_REGS;p++) begin
+            if (free_bitmap[p] && (!dispatch_writes || PW'(p)!=allocated_phys) && !free_found2) begin
+                allocated_phys2=PW'(p); free_found2=1;
+            end
+        end
+        dispatch_slot=-1; dispatch_slot2=-1;
+        for (int q=0;q<IQ_ENTRIES;q++)
+            if (queue_unit(q)==int'(decoded_unit) && !iq[q].valid && dispatch_slot<0) dispatch_slot=q;
+        for (int q=0;q<IQ_ENTRIES;q++)
+            if (queue_unit(q)==int'(decoded_unit2) && !iq[q].valid && q!=dispatch_slot && dispatch_slot2<0) dispatch_slot2=q;
+        dispatch_src1=decoded_rs1 ? speculative_map[instr[19:15]] : PW'(0);
+        dispatch_src2=dec_rs2 ? speculative_map[instr[24:20]] : PW'(0);
+        dispatch_src3=dec_rs3 ? speculative_map[instr[11:7]] : PW'(0);
+        // Lane two sees lane one's new mapping, including MAC's old rd and WAW.
+        dispatch_src12=dec_rs12 ? speculative_map[instr_second[19:15]] : PW'(0);
+        dispatch_src22=dec_rs22 ? speculative_map[instr_second[24:20]] : PW'(0);
+        dispatch_src32=dec_rs32 ? speculative_map[instr_second[11:7]] : PW'(0);
+        dispatch_old_pdst2=speculative_map[instr_second[11:7]];
+        if (dispatch_writes) begin
+            if (dec_rs12 && instr_second[19:15]==instr[11:7]) dispatch_src12=allocated_phys;
+            if (dec_rs22 && instr_second[24:20]==instr[11:7]) dispatch_src22=allocated_phys;
+            if (dec_rs32 && instr_second[11:7]==instr[11:7]) dispatch_src32=allocated_phys;
+            if (instr_second[11:7]==instr[11:7]) dispatch_old_pdst2=allocated_phys;
+        end
         dispatch_fire = rst_n && instr_valid && !recovering && !recover_event && !flush_backend &&
-            rob_count < CW'(ROB_ENTRIES) &&
-            (!(decoded_write && instr[11:7] != 0) || free_found) &&
-            (decoded_exception || dispatch_slot >= 0);
+            rob_count<CW'(ROB_ENTRIES) && (!dispatch_writes || free_found) &&
+            (decoded_exception || dispatch_slot>=0);
+        dispatch_fire2 = dispatch_fire && instr_second_valid && second_dispatch_safe &&
+            !decoded_exception && !decoded_serial && !dec_branch && !dec_jump &&
+            rob_count<CW'(ROB_ENTRIES-1) && dispatch_slot2>=0 &&
+            (!dispatch_writes2 || free_found2);
     end
 
     completion_t int_packet, mem_packet;
@@ -412,20 +489,104 @@ module ooo_core #(
         issue_fire = rst_n && selected_slot >= 0 && !flush_backend;
     end
 
+    integer selected_slot2;
+    logic [IQ_TREE_NODES-1:1] issue_tree_valid2;
+    logic [CW-1:0] issue_tree_age2 [1:IQ_TREE_NODES-1];
+    logic [IQ_SLOT_WIDTH-1:0] issue_tree_slot2 [1:IQ_TREE_NODES-1];
+    rob_entry_t selected2;
+    logic [31:0] operand12, operand22, operand32;
+    logic [3:0] unit_issue_valid;
+    rob_entry_t unit_instruction [0:3];
+    logic [RW-1:0] unit_rob [0:3];
+    logic [31:0] unit_operand1 [0:3], unit_operand2 [0:3], unit_operand3 [0:3];
+    always_comb begin
+        for (int node=1;node<IQ_TREE_NODES;node++) begin
+            issue_tree_valid2[node]=0;
+            issue_tree_age2[node]='0;
+            issue_tree_slot2[node]='0;
+        end
+        for (int q=0;q<IQ_ENTRIES;q++) begin
+            issue_tree_valid2[IQ_TREE_LEAVES+q]=issue_eligible[q] &&
+                queue_unit(q)!=int'(issue_unit) && !rob[iq[q].rob_tag].serial &&
+                !rob[iq[q].rob_tag].branch && !rob[iq[q].rob_tag].jump;
+            issue_tree_age2[IQ_TREE_LEAVES+q]=age(iq[q].rob_tag);
+            issue_tree_slot2[IQ_TREE_LEAVES+q]=IQ_SLOT_WIDTH'(q);
+        end
+        for (int node=IQ_TREE_LEAVES-1; node>0; node--) begin
+            if (issue_tree_valid2[2*node] && issue_tree_valid2[2*node+1]) begin
+                if (issue_tree_age2[2*node] <= issue_tree_age2[2*node+1]) begin
+                    issue_tree_valid2[node] = 1;
+                    issue_tree_age2[node] = issue_tree_age2[2*node];
+                    issue_tree_slot2[node] = issue_tree_slot2[2*node];
+                end else begin
+                    issue_tree_valid2[node] = 1;
+                    issue_tree_age2[node] = issue_tree_age2[2*node+1];
+                    issue_tree_slot2[node] = issue_tree_slot2[2*node+1];
+                end
+            end else if (issue_tree_valid2[2*node]) begin
+                issue_tree_valid2[node] = 1;
+                issue_tree_age2[node] = issue_tree_age2[2*node];
+                issue_tree_slot2[node] = issue_tree_slot2[2*node];
+            end else if (issue_tree_valid2[2*node+1]) begin
+                issue_tree_valid2[node] = 1;
+                issue_tree_age2[node] = issue_tree_age2[2*node+1];
+                issue_tree_slot2[node] = issue_tree_slot2[2*node+1];
+            end
+        end
+        selected_slot2=issue_tree_valid2[1] ? int'(issue_tree_slot2[1]) : -1;
+        selected2='0; issue_rob2='0; issue_unit2=0;
+        operand12=0; operand22=0; operand32=0;
+        if (selected_slot2>=0) begin
+            issue_rob2=iq[selected_slot2].rob_tag;
+            issue_unit2=2'(queue_unit(selected_slot2));
+            selected2=rob[issue_rob2];
+            operand12=(!iq[selected_slot2].ready1 && wb_valid && !wb_packet.exception &&
+                wb_packet.pdst!=0 && iq[selected_slot2].src1==wb_packet.pdst) ?
+                wb_packet.data : physical_regs[iq[selected_slot2].src1];
+            operand22=(!iq[selected_slot2].ready2 && wb_valid && !wb_packet.exception &&
+                wb_packet.pdst!=0 && iq[selected_slot2].src2==wb_packet.pdst) ?
+                wb_packet.data : physical_regs[iq[selected_slot2].src2];
+            operand32=(!iq[selected_slot2].ready3 && wb_valid && !wb_packet.exception &&
+                wb_packet.pdst!=0 && iq[selected_slot2].src3==wb_packet.pdst) ?
+                wb_packet.data : physical_regs[iq[selected_slot2].src3];
+        end
+        // Control/serial execution remains alone, so a redirect cannot accept
+        // a younger lane-two request on its resolution edge.
+        issue_fire2=issue_fire && selected_slot2>=0 && !selected.serial &&
+            !selected.branch && !selected.jump;
+    end
+    always_comb begin
+        unit_issue_valid='0;
+        for (int unit_number=0;unit_number<4;unit_number++) begin
+            unit_instruction[unit_number]='0; unit_rob[unit_number]='0;
+            unit_operand1[unit_number]=0; unit_operand2[unit_number]=0; unit_operand3[unit_number]=0;
+        end
+        if (issue_fire) begin
+            unit_issue_valid[issue_unit]=1;
+            unit_instruction[issue_unit]=selected; unit_rob[issue_unit]=issue_rob;
+            unit_operand1[issue_unit]=operand1; unit_operand2[issue_unit]=operand2; unit_operand3[issue_unit]=operand3;
+        end
+        if (issue_fire2) begin
+            unit_issue_valid[issue_unit2]=1;
+            unit_instruction[issue_unit2]=selected2; unit_rob[issue_unit2]=issue_rob2;
+            unit_operand1[issue_unit2]=operand12; unit_operand2[issue_unit2]=operand22; unit_operand3[issue_unit2]=operand32;
+        end
+    end
+
     logic units_rst_n;
     assign units_rst_n = rst_n && !flush_backend;
     ooo_multiply #(.TAG_WIDTH(TAG_WIDTH)) u_multiply (
-        .clk(clk), .rst_n(units_rst_n), .req_valid(issue_fire && issue_unit == 1),
-        .req_ready(mul_req_ready), .req_a(operand1), .req_b(operand2), .req_c(operand3),
-        .req_op(selected.op), .req_tag({issue_rob,selected.pdst}),
+        .clk(clk), .rst_n(units_rst_n), .req_valid(unit_issue_valid[1]),
+        .req_ready(mul_req_ready), .req_a(unit_operand1[1]), .req_b(unit_operand2[1]), .req_c(unit_operand3[1]),
+        .req_op(unit_instruction[1].op), .req_tag({unit_rob[1],unit_instruction[1].pdst}),
         .resp_valid(mul_valid), .resp_ready(mul_resp_ready), .resp_result(mul_data), .resp_tag(mul_tag)
     );
     alu_div #(.DATA_WIDTH(32), .TAG_WIDTH(TAG_WIDTH)) u_divider (
-        .clk(clk), .rst_n(units_rst_n), .req_valid(issue_fire && issue_unit == 2),
-        .req_ready(div_req_ready), .req_dividend(operand1), .req_divisor(operand2),
-        .req_signed(selected.op == ALU_DIV || selected.op == ALU_REM),
-        .req_remainder(selected.op == ALU_REM || selected.op == ALU_REMU),
-        .req_tag({issue_rob,selected.pdst}), .resp_valid(div_valid),
+        .clk(clk), .rst_n(units_rst_n), .req_valid(unit_issue_valid[2]),
+        .req_ready(div_req_ready), .req_dividend(unit_operand1[2]), .req_divisor(unit_operand2[2]),
+        .req_signed(unit_instruction[2].op == ALU_DIV || unit_instruction[2].op == ALU_REM),
+        .req_remainder(unit_instruction[2].op == ALU_REM || unit_instruction[2].op == ALU_REMU),
+        .req_tag({unit_rob[2],unit_instruction[2].pdst}), .resp_valid(div_valid),
         .resp_ready(div_resp_ready), .resp_result(div_data), .resp_tag(div_tag)
     );
 
@@ -434,10 +595,10 @@ module ooo_core #(
     logic csr_illegal;
     logic mret_retire, branch_recovery_retire;
     ooo_csr u_csr (
-        .clk(clk), .rst_n(rst_n), .access_valid(issue_fire && issue_unit == 0 && selected.csr),
-        .addr(selected.instr[31:20]), .funct3(selected.instr[14:12]),
-        .source(selected.instr[14] ? {27'b0,selected.instr[19:15]} : operand1),
-        .source_nonzero(selected.instr[19:15] != 0), .read_data(csr_read_data), .illegal(csr_illegal),
+        .clk(clk), .rst_n(rst_n), .access_valid(unit_issue_valid[0] && unit_instruction[0].csr),
+        .addr(unit_instruction[0].instr[31:20]), .funct3(unit_instruction[0].instr[14:12]),
+        .source(unit_instruction[0].instr[14] ? {27'b0,unit_instruction[0].instr[19:15]} : unit_operand1[0]),
+        .source_nonzero(unit_instruction[0].instr[19:15] != 0), .read_data(csr_read_data), .illegal(csr_illegal),
         .trap_valid(retire_trap), .trap_pc(retire_pc), .trap_cause(retire_cause), .trap_tval(retire_tval),
         .mret_valid(mret_retire), .mtvec(csr_mtvec), .mepc(csr_mepc), .mstatus(csr_mstatus),
         .mcause(csr_mcause), .mtval(csr_mtval), .mscratch(csr_mscratch)
@@ -447,11 +608,11 @@ module ooo_core #(
     logic branch_taken;
     completion_t int_result;
     always_comb begin
-        alu_a = selected.src_pc ? selected.pc : operand1;
-        alu_b = selected.src_imm ? selected.imm : operand2;
+        alu_a = unit_instruction[0].src_pc ? unit_instruction[0].pc : unit_operand1[0];
+        alu_b = unit_instruction[0].src_imm ? unit_instruction[0].imm : unit_operand2[0];
         alu_value = 0;
         branch_taken = 0;
-        case (selected.op)
+        case (unit_instruction[0].op)
             ALU_ADD: alu_value = alu_a+alu_b;
             ALU_SUB: alu_value = alu_a-alu_b;
             ALU_AND: alu_value = alu_a & alu_b;
@@ -462,41 +623,41 @@ module ooo_core #(
             ALU_SRA: alu_value = $signed(alu_a) >>> alu_b[4:0];
             ALU_SLT: alu_value = {31'b0,$signed(alu_a) < $signed(alu_b)};
             ALU_SLTU: alu_value = {31'b0,alu_a < alu_b};
-            ALU_BEQ: branch_taken = operand1 == operand2;
-            ALU_BNE: branch_taken = operand1 != operand2;
-            ALU_BLT: branch_taken = $signed(operand1) < $signed(operand2);
-            ALU_BGE: branch_taken = $signed(operand1) >= $signed(operand2);
-            ALU_BLTU: branch_taken = operand1 < operand2;
-            ALU_BGEU: branch_taken = operand1 >= operand2;
+            ALU_BEQ: branch_taken = unit_operand1[0] == unit_operand2[0];
+            ALU_BNE: branch_taken = unit_operand1[0] != unit_operand2[0];
+            ALU_BLT: branch_taken = $signed(unit_operand1[0]) < $signed(unit_operand2[0]);
+            ALU_BGE: branch_taken = $signed(unit_operand1[0]) >= $signed(unit_operand2[0]);
+            ALU_BLTU: branch_taken = unit_operand1[0] < unit_operand2[0];
+            ALU_BGEU: branch_taken = unit_operand1[0] >= unit_operand2[0];
             default: begin end
         endcase
-        resolved_pc = selected.pc+32'd4;
-        if (selected.jump || (selected.branch && branch_taken))
-            resolved_pc = selected.jalr ? ((operand1+selected.imm) & 32'hfffffffe) : selected.pc+selected.imm;
-        if (selected.mret) resolved_pc = csr_mepc;
+        resolved_pc = unit_instruction[0].pc+32'd4;
+        if (unit_instruction[0].jump || (unit_instruction[0].branch && branch_taken))
+            resolved_pc = unit_instruction[0].jalr ? ((unit_operand1[0]+unit_instruction[0].imm) & 32'hfffffffe) : unit_instruction[0].pc+unit_instruction[0].imm;
+        if (unit_instruction[0].mret) resolved_pc = csr_mepc;
         int_result = '0;
-        int_result.rob_tag = issue_rob;
-        int_result.pdst = selected.pdst;
+        int_result.rob_tag = unit_rob[0];
+        int_result.pdst = unit_instruction[0].pdst;
         int_result.data = alu_value;
         int_result.taken = branch_taken;
-        if (selected.instr[6:0] == 7'h37) int_result.data = selected.imm;
-        if (selected.jump) int_result.data = selected.pc+32'd4;
-        if (selected.csr) begin
+        if (unit_instruction[0].instr[6:0] == 7'h37) int_result.data = unit_instruction[0].imm;
+        if (unit_instruction[0].jump) int_result.data = unit_instruction[0].pc+32'd4;
+        if (unit_instruction[0].csr) begin
             int_result.data = csr_read_data;
             if (csr_illegal) begin
                 int_result.exception = 1;
                 int_result.cause = 2;
-                int_result.tval = selected.instr;
+                int_result.tval = unit_instruction[0].instr;
             end
         end
-        if ((selected.jump || (selected.branch && branch_taken)) && resolved_pc[1:0] != 0) begin
+        if ((unit_instruction[0].jump || (unit_instruction[0].branch && branch_taken)) && resolved_pc[1:0] != 0) begin
             int_result.exception = 1;
             int_result.cause = 0;
             int_result.tval = resolved_pc;
         end
         recover_event = issue_fire && issue_unit == 0 && !int_result.exception &&
-            ((selected.jump && resolved_pc != selected.pc+32'd4) ||
-             (selected.branch && branch_taken != selected.pred_taken));
+            ((unit_instruction[0].jump && resolved_pc != unit_instruction[0].pc+32'd4) ||
+             (unit_instruction[0].branch && branch_taken != unit_instruction[0].pred_taken));
     end
 
     logic [RW-1:0] memory_rob;
@@ -509,18 +670,18 @@ module ooo_core #(
     logic [3:0] issue_store_strobes;
     logic memory_misaligned;
     always_comb begin
-        effective_address = operand1+selected.imm;
-        memory_misaligned = (selected.mem_size == 1 && effective_address[0]) ||
-                            (selected.mem_size == 2 && effective_address[1:0] != 0);
-        issue_store_data = operand2 << (8*effective_address[1:0]);
-        case (selected.mem_size)
+        effective_address = unit_operand1[3]+unit_instruction[3].imm;
+        memory_misaligned = (unit_instruction[3].mem_size == 1 && effective_address[0]) ||
+                            (unit_instruction[3].mem_size == 2 && effective_address[1:0] != 0);
+        issue_store_data = unit_operand2[3] << (8*effective_address[1:0]);
+        case (unit_instruction[3].mem_size)
             0: begin
                 issue_store_strobes = 4'b0001 << effective_address[1:0];
-                issue_store_data = {24'b0,operand2[7:0]} << (8*effective_address[1:0]);
+                issue_store_data = {24'b0,unit_operand2[3][7:0]} << (8*effective_address[1:0]);
             end
             1: begin
                 issue_store_strobes = 4'b0011 << effective_address[1:0];
-                issue_store_data = {16'b0,operand2[15:0]} << (8*effective_address[1:0]);
+                issue_store_data = {16'b0,unit_operand2[3][15:0]} << (8*effective_address[1:0]);
             end
             default: issue_store_strobes = 4'b1111;
         endcase
@@ -556,6 +717,21 @@ module ooo_core #(
         retire_mem_strb = memory_strobes;
         retire_cause = rob[rob_head].cause;
         retire_tval = rob[rob_head].tval;
+        // Lane two never takes a trap or retires a serial/control/memory
+        // instruction. Those entries become the sole head on the next cycle.
+        retire_valid2 = retire_valid && !retire_trap && !recovering &&
+            !rob[rob_head].serial && !rob[rob_head].branch && !rob[rob_head].jump &&
+            rob_count>CW'(1) && rob[rob_head2].valid && rob[rob_head2].done &&
+            !rob[rob_head2].exception && !rob[rob_head2].serial &&
+            !rob[rob_head2].branch && !rob[rob_head2].jump &&
+            !rob[rob_head2].load && !rob[rob_head2].store;
+        retire_pc2=rob[rob_head2].pc;
+        retire_instr2=rob[rob_head2].instr;
+        retire_rd_we2=retire_valid2 && rob[rob_head2].writes_rd;
+        retire_rd2=rob[rob_head2].rd;
+        retire_rd_data2=rob[rob_head2].result;
+        retire_mem_we2=0; retire_mem_addr2=0; retire_mem_data2=0; retire_mem_strb2=0;
+        retire_trap2=0; retire_cause2=0; retire_tval2=0;
         mret_retire = retire_valid && !retire_trap && rob[rob_head].mret;
         branch_recovery_retire = retire_valid && recovering && rob_head == recovery_rob;
         flush_backend = retire_trap || mret_retire || branch_recovery_retire;
@@ -618,17 +794,21 @@ module ooo_core #(
             end
             if (retire_valid) begin
                 rob[rob_head].valid <= 0;
-                rob_head <= next_rob(rob_head);
+                rob_head <= retire_valid2 ? next_rob(rob_head2) : rob_head2;
                 if (retire_rd_we) begin
                     committed_map[rob[rob_head].rd] <= rob[rob_head].pdst;
                     free_bitmap[rob[rob_head].old_pdst] <= 1;
                 end
             end
-            case ({dispatch_fire,retire_valid})
-                2'b10: rob_count <= rob_count+1'b1;
-                2'b01: rob_count <= rob_count-1'b1;
-                default: begin end
-            endcase
+            if (retire_valid2) begin
+                rob[rob_head2].valid <= 0;
+                // Later lane wins WAW; its old mapping may be lane one's pdst.
+                if (retire_rd_we2) begin
+                    committed_map[rob[rob_head2].rd] <= rob[rob_head2].pdst;
+                    free_bitmap[rob[rob_head2].old_pdst] <= 1;
+                end
+            end
+            rob_count <= rob_count+CW'(dispatch_count)-CW'(retire_count);
             if (dispatch_fire) begin
                 rob[rob_tail] <= '0;
                 rob[rob_tail].valid <= 1;
@@ -657,7 +837,7 @@ module ooo_core #(
                 rob[rob_tail].exception <= decoded_exception;
                 rob[rob_tail].cause <= decoded_cause;
                 rob[rob_tail].tval <= decoded_tval;
-                rob_tail <= next_rob(rob_tail);
+                rob_tail <= dispatch_fire2 ? next_rob(rob_tail2) : rob_tail2;
                 if (decoded_write && instr[11:7] != 0) begin
                     speculative_map[instr[11:7]] <= allocated_phys;
                     free_bitmap[allocated_phys] <= 0;
@@ -677,32 +857,67 @@ module ooo_core #(
                         (wb_valid && !wb_packet.exception && wb_packet.pdst == dispatch_src3);
                 end
             end
-            if (issue_fire) begin
-                iq[selected_slot].valid <= 0;
-                if (issue_unit == 0) begin
-                    int_valid <= 1;
-                    int_packet <= int_result;
+            if (dispatch_fire2) begin
+                rob[rob_tail2] <= '0;
+                rob[rob_tail2].valid <= 1;
+                rob[rob_tail2].done <= 0;
+                rob[rob_tail2].pc <= instr_second_pc;
+                rob[rob_tail2].instr <= instr_second;
+                rob[rob_tail2].rd <= instr_second[11:7];
+                rob[rob_tail2].writes_rd <= dispatch_writes2;
+                rob[rob_tail2].pdst <= dispatch_writes2 ? allocated_phys2 : PW'(0);
+                rob[rob_tail2].old_pdst <= dispatch_old_pdst2;
+                rob[rob_tail2].op <= dec_op2;
+                rob[rob_tail2].imm <= dec_imm2;
+                rob[rob_tail2].src_imm <= dec_src_imm2;
+                rob[rob_tail2].src_pc <= dec_src_pc2;
+                rob[rob_tail2].pred_taken <= instr_second_pred_taken;
+                rob[rob_tail2].load <= dec_load2;
+                rob[rob_tail2].store <= dec_store2;
+                rob[rob_tail2].mem_size <= dec_size2;
+                rob[rob_tail2].mem_unsigned <= dec_unsigned2;
+                if (dispatch_writes2) begin
+                    speculative_map[instr_second[11:7]] <= allocated_phys2;
+                    free_bitmap[allocated_phys2] <= 0;
+                    physical_ready[allocated_phys2] <= 0;
                 end
-                if (issue_unit == 3) begin
-                    if (memory_misaligned) begin
-                        mem_valid <= 1;
-                        mem_packet <= '0;
-                        mem_packet.rob_tag <= issue_rob;
-                        mem_packet.pdst <= selected.pdst;
-                        mem_packet.exception <= 1;
-                        mem_packet.cause <= selected.store ? 32'd6 : 32'd4;
-                        mem_packet.tval <= effective_address;
-                    end else begin
-                        mem_busy <= 1;
-                        memory_rob <= issue_rob;
-                        memory_pdst <= selected.pdst;
-                        memory_load <= selected.load;
-                        memory_unsigned <= selected.mem_unsigned;
-                        memory_size <= selected.mem_size;
-                        memory_address <= effective_address;
-                        memory_wdata <= issue_store_data;
-                        memory_strobes <= issue_store_strobes;
-                    end
+                iq[dispatch_slot2].valid <= 1;
+                iq[dispatch_slot2].rob_tag <= rob_tail2;
+                iq[dispatch_slot2].src1 <= dispatch_src12;
+                iq[dispatch_slot2].src2 <= dispatch_src22;
+                iq[dispatch_slot2].src3 <= dispatch_src32;
+                iq[dispatch_slot2].ready1 <= !(dispatch_writes && dispatch_src12==allocated_phys) &&
+                    (physical_ready[dispatch_src12] || (wb_valid && !wb_packet.exception && wb_packet.pdst==dispatch_src12));
+                iq[dispatch_slot2].ready2 <= !(dispatch_writes && dispatch_src22==allocated_phys) &&
+                    (physical_ready[dispatch_src22] || (wb_valid && !wb_packet.exception && wb_packet.pdst==dispatch_src22));
+                iq[dispatch_slot2].ready3 <= !(dispatch_writes && dispatch_src32==allocated_phys) &&
+                    (physical_ready[dispatch_src32] || (wb_valid && !wb_packet.exception && wb_packet.pdst==dispatch_src32));
+            end
+            if (issue_fire) iq[selected_slot].valid <= 0;
+            if (issue_fire2) iq[selected_slot2].valid <= 0;
+            if (unit_issue_valid[0]) begin
+                int_valid <= 1;
+                int_packet <= int_result;
+            end
+            if (unit_issue_valid[3]) begin
+                if (memory_misaligned) begin
+                    mem_valid <= 1;
+                    mem_packet <= '0;
+                    mem_packet.rob_tag <= unit_rob[3];
+                    mem_packet.pdst <= unit_instruction[3].pdst;
+                    mem_packet.exception <= 1;
+                    mem_packet.cause <= unit_instruction[3].store ? 32'd6 : 32'd4;
+                    mem_packet.tval <= effective_address;
+                end else begin
+                    mem_busy <= 1;
+                    memory_rob <= unit_rob[3];
+                    memory_pdst <= unit_instruction[3].pdst;
+                    memory_load <= unit_instruction[3].load;
+                    memory_unsigned <= unit_instruction[3].mem_unsigned;
+                    memory_size <= unit_instruction[3].mem_size;
+                    memory_address <= effective_address;
+                    memory_wdata <= issue_store_data;
+                    memory_strobes <= issue_store_strobes;
                 end
             end
             if (mem_busy && !d_waitrequest) begin
@@ -719,7 +934,7 @@ module ooo_core #(
                 recovering <= 1;
                 recovery_rob <= issue_rob;
                 recovery_target <= resolved_pc;
-                rob_count <= age(issue_rob) + CW'(1) - CW'(retire_valid);
+                rob_count <= age(issue_rob) + CW'(1) - CW'(retire_count);
                 for (int r=0; r<ROB_ENTRIES; r++)
                     if (age(RW'(r)) > age(issue_rob)) rob[r].valid <= 0;
                 for (int q=0; q<IQ_ENTRIES; q++)
@@ -782,6 +997,10 @@ module ooo_core #(
                 if (rob[s].valid && rob[s].writes_rd) assert (rob[r].pdst != rob[s].pdst);
         end
         if (retire_rd_we) assert (rob[rob_head].old_pdst != 0 && !free_bitmap[rob[rob_head].old_pdst]);
+        if (retire_rd_we2) assert (rob[rob_head2].old_pdst != 0 && !free_bitmap[rob[rob_head2].old_pdst]);
+        if (issue_fire2) assert (issue_fire && issue_unit2!=issue_unit && selected_slot2!=selected_slot);
+        if (dispatch_fire2) assert (dispatch_fire && dispatch_slot2!=dispatch_slot);
+        if (dispatch_fire2 && dispatch_writes && dispatch_writes2) assert (allocated_phys!=allocated_phys2);
     end
     assert property (@(posedge clk) disable iff (!rst_n)
         (d_read || d_write) && d_waitrequest |=> $stable({d_read,d_write,d_addr,d_wdata,d_wstrb}));

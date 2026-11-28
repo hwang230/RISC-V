@@ -1,8 +1,8 @@
 current_design ooo_core
 
-# Identical to the in-order 100 MHz exploration budget. Retirement is an
-# observable architectural interface and receives the same output budget.
-create_clock -name core_clock -period 10.000 [get_ports clk]
+# Out-of-order timing target: 1 ns period (1 GHz).
+# Retirement is an observable interface and receives the same output budget.
+create_clock -name core_clock -period 1.000 [get_ports clk]
 set_clock_uncertainty -setup 0.200 [get_clocks core_clock]
 set_clock_uncertainty -hold 0.100 [get_clocks core_clock]
 set_clock_transition 0.100 [get_clocks core_clock]

@@ -7,8 +7,8 @@ Hope I get to commit daily to this project. It will go very slowly but one day s
 ## Project Status
 
 The repository keeps the in-order core in `src/core.sv` and provides a separate,
-single-dispatch out-of-order backend in `src/ooo_core.sv`. Both can be checked
-against the same architectural retirement trace. The out-of-order backend
+two-wide out-of-order backend in `src/ooo_core.sv`. Both can be checked against
+the same architectural retirement trace. The out-of-order backend
 supports RV32IM and Zicsr with custom three-source MAC, machine-mode synchronous
 traps, a reorder buffer, physical-register renaming, ordered head-only memory
 accesses, and elastic tagged multiply/divide units. Its default storage sizes

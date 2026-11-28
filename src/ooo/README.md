@@ -8,22 +8,30 @@ testbench to infer architectural behavior from pipeline stage registers.
 The default capacities are a 32-entry reorder buffer, 64 physical integer
 registers, and integer/multiply/divide/memory issue queues of 8/4/2/4 entries.
 Each capacity is a top-level parameter. The fetch FIFO retains four entries.
-Each cycle can dispatch, issue and retire at most one instruction. Issue picks
-the oldest ready instruction whose execution unit can accept work, using ROB
-age relative to its head. Issue entries remain stationary until issue or squash.
+The superscalar backend can dispatch and retire two instructions per cycle.
+It can issue two ready instructions in one cycle when they use different
+execution units; each shared unit still accepts at most one request per cycle.
+Branches, jumps and serial instructions issue alone. Memory remains head-only
+with one outstanding transaction. Issue selection chooses the oldest eligible
+entry for each lane using ROB age relative to the head. Retirement preserves
+program order, including same-register WAW updates.
 
 Renaming reads all three source mappings before changing the destination map.
 Physical zero is permanently reserved. An instruction writing architectural
 zero executes without allocating a physical destination; loads and CSR accesses
 still check for faults. Source readiness is captured at dispatch and woken by
-the shared writeback port. The physical register array has three asynchronous
-read ports and one synchronous write port.
+the shared writeback port. Lane two reads the rename map after lane one's
+rename, preserving same-bundle RAW, WAW and MAC old-destination dependencies.
+The physical register array has six asynchronous read ports and one synchronous
+write port.
 
 Integer and branch results occupy a one-entry registered completion buffer.
 Multiplication and MAC share a single multiplier in a three-stage elastic
 pipeline. The existing 32-stage elastic divider carries ROB/physical tags.
 One registered memory transaction may be outstanding. Each unit retains its
-completion until accepted; writeback accepts the oldest live completion.
+completion until accepted; the single writeback port accepts the oldest live
+completion. This port and the one-response-per-cycle fetch path limit sustained
+throughput even when dispatch or retirement uses both lanes.
 
 Memory instructions and CSR/MRET/FENCE instructions issue only at the ROB head.
 Memory requests remain stable until acknowledgment. No speculative memory
