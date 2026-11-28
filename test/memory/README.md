@@ -34,6 +34,7 @@ tclsh test/memory/run_l2_integration.tcl
 tclsh test/memory/run_l1i.tcl
 tclsh test/memory/run_l1d.tcl
 tclsh test/memory/run_memory_subsystem.tcl
+tclsh test/memory/run_memory_subsystem.tcl --l1-ways 8 --l2-ways 4
 tclsh test/memory/run_memory_widths.tcl
 
 # Check progress as RTL is implemented; lint does not imply simulation passed.
@@ -47,7 +48,8 @@ tclsh test/memory/run_all.tcl --seeds 1,7,42 --random-iters 1000
 # Record FST waveforms; preserve the RTL's production latencies if desired.
 tclsh test/memory/run_l2_integration.tcl --waves --l2-latency 20 --dram-latency 100
 
-# Faster geometry for debugging; 64-byte lines and four ways are retained.
+# Mixed associativity is supported for the complete hierarchy; --num-ways N
+# remains a shorthand for setting both L1 and L2 to N.
 tclsh test/memory/run_all.tcl --l1-cache-size 1024 --cache-size 4096 --l1-latency 1 --l2-latency 1 --dram-latency 1
 
 tclsh test/memory/run_all.tcl --help

@@ -1,7 +1,9 @@
 `include "cpu_pkg.sv"
 `include "alu_arithmetic.sv"
 `include "alu_branch.sv"
+`ifndef UVM_EXTERNAL_DIV
 `include "alu_div.sv"
+`endif
 `include "alu_logical.sv"
 `include "alu_mac.sv"
 `include "alu_multiply.sv"
@@ -11,7 +13,8 @@ import cpu_pkg::*;
 
 module alu #(
     parameter int unsigned DATA_WIDTH = 32,
-    parameter int unsigned ADDR_WIDTH = 32
+    parameter int unsigned ADDR_WIDTH = 32,
+    parameter bit COMBINATIONAL_MULTIPLY = 1'b1
 )(
     // input definition
     input logic [DATA_WIDTH-1:0] rs1_val,
@@ -26,7 +29,9 @@ module alu #(
     // output signal
     output logic [DATA_WIDTH-1:0] alu_result,
     // Address view of the result for load/store effective-address calculation.
-    output logic [ADDR_WIDTH-1:0] alu_addr
+    output logic [ADDR_WIDTH-1:0] alu_addr,
+    output logic [ADDR_WIDTH-1:0] arithmetic_addr,
+    output logic branch_taken
 ); 
     logic [DATA_WIDTH-1:0] alu_rs1_val;
     logic [DATA_WIDTH-1:0] alu_rs2_val;
@@ -49,6 +54,9 @@ module alu #(
     // Arithmetic wraps at DATA_WIDTH. A narrower address keeps the low bits;
     // a wider address zero-extends the unsigned result.
     assign alu_addr = ADDR_WIDTH'(alu_result);
+    // Execute can resolve branches and JALR without the writeback result mux.
+    assign arithmetic_addr = ADDR_WIDTH'(arithmetic_result);
+    assign branch_taken = branch_result[0];
 
     // modules instantiation
     alu_arithmetic #(.DATA_WIDTH(DATA_WIDTH)) arithmetic_unit(
@@ -72,20 +80,25 @@ module alu #(
         .result(logical_result)
     );
 
-    alu_mac #(.DATA_WIDTH(DATA_WIDTH)) mac_unit(
-        .rs1_val(alu_rs1_val),
-        .rs2_val(alu_rs2_val),
-        .rd_old_val(rd_old_val),
-        .alu_op(cur_id_alu_op),
-        .result(mac_result)
-    );
+    if (COMBINATIONAL_MULTIPLY) begin : g_multiply
+        alu_mac #(.DATA_WIDTH(DATA_WIDTH)) mac_unit(
+            .rs1_val(alu_rs1_val),
+            .rs2_val(alu_rs2_val),
+            .rd_old_val(rd_old_val),
+            .alu_op(cur_id_alu_op),
+            .result(mac_result)
+        );
 
-    alu_multiply #(.DATA_WIDTH(DATA_WIDTH)) multiply_unit(
-        .rs1_val(alu_rs1_val),
-        .rs2_val(alu_rs2_val),
-        .alu_op(cur_id_alu_op),
-        .result(multiply_result)
-    );
+        alu_multiply #(.DATA_WIDTH(DATA_WIDTH)) multiply_unit(
+            .rs1_val(alu_rs1_val),
+            .rs2_val(alu_rs2_val),
+            .alu_op(cur_id_alu_op),
+            .result(multiply_result)
+        );
+    end else begin : g_external_multiply
+        assign mac_result = '0;
+        assign multiply_result = '0;
+    end
 
     alu_shift #(.DATA_WIDTH(DATA_WIDTH)) shift_unit(
         .rs1_val(alu_rs1_val),
@@ -120,7 +133,7 @@ module alu #(
             end
 
             ALU_DIV, ALU_DIVU, ALU_REM, ALU_REMU: begin
-                // DIV/REM are handled by the decoupled pipelined unit in core.
+                // The core executes DIV/REM in a separate divider.
                 alu_result = '0;
             end
 
