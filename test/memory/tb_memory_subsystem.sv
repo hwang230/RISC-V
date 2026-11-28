@@ -11,15 +11,19 @@
 module tb_memory_subsystem #(
     parameter int L1_CACHE_SIZE = 65536,
     parameter int L2_CACHE_SIZE = 262144,
+    // NUM_WAYS remains as a compatibility shorthand for equal associativity.
+    parameter int NUM_WAYS = 4,
+    parameter int L1_NUM_WAYS = NUM_WAYS,
+    parameter int L2_NUM_WAYS = NUM_WAYS,
     parameter int L1_LATENCY = 2,
     parameter int L2_LATENCY = 3,
     parameter int DRAM_LATENCY = 4
 );
     localparam int MEM_SIZE = 1024 * 1024;
     localparam int WORDS = MEM_SIZE / 4;
-    localparam int L1_SETS = L1_CACHE_SIZE / 256;
-    localparam int L2_SETS = L2_CACHE_SIZE / 256;
-    localparam int L1_STRIDE = L1_CACHE_SIZE / 4;
+    localparam int L1_SETS = L1_CACHE_SIZE / (64 * L1_NUM_WAYS);
+    localparam int L2_SETS = L2_CACHE_SIZE / (64 * L2_NUM_WAYS);
+    localparam int L1_STRIDE = L1_CACHE_SIZE / L1_NUM_WAYS;
     localparam logic [31:0] DATA_BASE = 32'h0008_0000;
     localparam int LAST_DATA_TAG =
         (MEM_SIZE - 64 - DATA_BASE - (L1_SETS - 1) * 64) / L1_STRIDE;
@@ -37,6 +41,8 @@ module tb_memory_subsystem #(
     memory_system #(
         .L1_CACHE_SIZE(L1_CACHE_SIZE),
         .L2_CACHE_SIZE(L2_CACHE_SIZE),
+        .L1_NUM_WAYS(L1_NUM_WAYS),
+        .L2_NUM_WAYS(L2_NUM_WAYS),
         .L1_LATENCY(L1_LATENCY),
         .L2_LATENCY(L2_LATENCY),
         .DRAM_LATENCY(DRAM_LATENCY),
@@ -81,6 +87,8 @@ module tb_memory_subsystem #(
     int unsigned contention = 0, directed_passed = 0;
     int unsigned address_range_checks = 0;
     int unsigned i_refill_word = 0, d_refill_word = 0, wb_word = 0;
+    int unsigned l1i_misses, l1d_misses, l2_misses;
+    real l1i_miss_rate, l1d_miss_rate, combined_l1_miss_rate, l2_miss_rate;
     logic [31:0] i_line, d_line, wb_line, i_read_address, d_read_address, mem_read_address;
     logic [31:0] wb_address, wb_data, mem_write_address, mem_write_data;
     bit wb_aw_pending = 0, wb_w_pending = 0, wb_checked = 0, wb_committed = 0;
@@ -121,7 +129,7 @@ module tb_memory_subsystem #(
 
     task automatic check_l1_set(input bit instruction, input int set_number);
         int unsigned word_index, tag_number;
-        for (int way = 0; way < 4; way++) begin
+        for (int way = 0; way < L1_NUM_WAYS; way++) begin
             if (instruction ? dut.l1i.valid_array[set_number][way] : dut.l1d.valid_array[set_number][way]) begin
                 tag_number = instruction ? int'(dut.l1i.tag_array[set_number][way]) :
                                            int'(dut.l1d.tag_array[set_number][way]);
@@ -361,7 +369,7 @@ module tb_memory_subsystem #(
             $fatal(1, "L1 read hit unexpectedly accessed L2/DRAM");
         passed("L1 instruction/data hits and same-line word selection");
 
-        for (int tag_number = 0; tag_number < 5; tag_number++)
+        for (int tag_number = 0; tag_number <= L1_NUM_WAYS; tag_number++)
             fetch(line_address(0, 2, tag_number));
         before_i = i_ar; before_mem = mem_ar;
         fetch(line_address(0, 2, 0));
@@ -379,7 +387,7 @@ module tb_memory_subsystem #(
         passed("write-back hit remains local and CPU read sees latest store");
 
         before_writes = mem_b;
-        for (int tag_number = 1; tag_number <= 4; tag_number++)
+        for (int tag_number = 1; tag_number <= L1_NUM_WAYS; tag_number++)
             data_access(0, line_address(1, 1, tag_number));
         if (mem_b - before_writes != 16 || dut.dram.memory[address / 4] !== 32'hdeadbeef)
             $fatal(1, "dirty victim must write back 16 words through L2 to real DRAM");
@@ -393,7 +401,7 @@ module tb_memory_subsystem #(
         data_access(0, address);
         if (d_ar - before_d != 16 || mem_b != before_writes || dut.dram.memory[address / 4] !== old_value)
             $fatal(1, "write allocation must refill then retain dirty data locally");
-        for (int tag_number = 1; tag_number <= 4; tag_number++)
+        for (int tag_number = 1; tag_number <= L1_NUM_WAYS; tag_number++)
             data_access(0, line_address(1, 3, tag_number));
         if (mem_b - before_writes != 16 || dut.dram.memory[address / 4] !== 32'hc001cafe)
             $fatal(1, "write-allocated dirty line did not survive eviction");
@@ -402,8 +410,8 @@ module tb_memory_subsystem #(
 
         before_i = i_ar; before_d = d_ar; before_contention = contention;
         fork
-            fetch(line_address(0, 0, 7) + 12);
-            data_access(0, line_address(1, 1, 7) + 36);
+            fetch(line_address(0, 0, L1_NUM_WAYS + 1) + 12);
+            data_access(0, line_address(1, 1, L1_NUM_WAYS + 1) + 36);
         join
         if (i_ar - before_i != 16 || d_ar - before_d != 16 || contention == before_contention)
             $fatal(1, "simultaneous instruction/data misses did not exercise L2 arbitration");
@@ -423,7 +431,7 @@ module tb_memory_subsystem #(
         data_access(0, address);
         if (dut.dram.memory[address / 4] !== old_value || mem_b != before_writes)
             $fatal(1, "last-word store must remain dirty in L1D before eviction");
-        for (int tag_number = LAST_DATA_TAG - 4; tag_number < LAST_DATA_TAG; tag_number++)
+        for (int tag_number = LAST_DATA_TAG - L1_NUM_WAYS; tag_number < LAST_DATA_TAG; tag_number++)
             data_access(0, line_address(1, L1_SETS - 1, tag_number));
         if (mem_b - before_writes != 16 || dut.dram.memory[address / 4] !== 32'hb0adf00d)
             $fatal(1, "last valid line did not write back through L2 to DRAM");
@@ -453,16 +461,17 @@ module tb_memory_subsystem #(
     endtask
 
     task automatic drain_dirty_lines();
-        // Four previously unused tags displace every original way in each
+        // Previously unused tags displace every original way in each
         // written set using normal CPU loads. Reset must not be used to flush.
         for (int set_number = 0; set_number < L1_SETS; set_number++)
             if (written_set[set_number])
-                for (int tag_number = 24; tag_number < 28; tag_number++)
+                for (int tag_number = LAST_DATA_TAG - L1_NUM_WAYS;
+                     tag_number <= LAST_DATA_TAG; tag_number++)
                     data_access(0, line_address(1, set_number, tag_number));
         for (int set_number = 0; set_number < L1_SETS; set_number++) begin
             check_l1_set(1, set_number);
             check_l1_set(0, set_number);
-            for (int way = 0; way < 4; way++)
+            for (int way = 0; way < L1_NUM_WAYS; way++)
                 if (dut.l1d.valid_array[set_number][way] && dut.l1d.dirty_array[set_number][way] !== 1'b0)
                     $fatal(1, "dirty line remains after conflict-read drain");
         end
@@ -471,7 +480,7 @@ module tb_memory_subsystem #(
                 dut.dram.memory[word_index] !== architectural[word_index])
                 $fatal(1, "final architectural/backing/DRAM mismatch at %08x", word_index * 4);
         for (int set_number = 0; set_number < L2_SETS; set_number++)
-            for (int way = 0; way < 4; way++)
+            for (int way = 0; way < L2_NUM_WAYS; way++)
                 if (dut.l2.valid_array[set_number][way])
                     for (int word_number = 0; word_number < 16; word_number++) begin
                         int unsigned word_index;
@@ -487,6 +496,8 @@ module tb_memory_subsystem #(
         if (L1_CACHE_SIZE < 1024 || L1_CACHE_SIZE > 65536 ||
             (L1_CACHE_SIZE & (L1_CACHE_SIZE - 1)) != 0 ||
             L2_CACHE_SIZE < 4 * L1_CACHE_SIZE || L2_CACHE_SIZE > 262144 ||
+            L1_NUM_WAYS < 1 || (L1_NUM_WAYS & (L1_NUM_WAYS - 1)) != 0 ||
+            L2_NUM_WAYS < 1 || (L2_NUM_WAYS & (L2_NUM_WAYS - 1)) != 0 ||
             (L2_CACHE_SIZE & (L2_CACHE_SIZE - 1)) != 0 ||
             L1_LATENCY < 1 || L2_LATENCY < 1 || DRAM_LATENCY < 1)
             $fatal(1, "subsystem requires power-of-two L1 1024..65536, L2 4*L1..262144, positive latencies");
@@ -513,7 +524,7 @@ module tb_memory_subsystem #(
             int'(dut.dram.state) != 0 || i_waitrequest !== 1'b0 || d_waitrequest !== 1'b0)
             $fatal(1, "subsystem failed reset/idle checks");
         for (int set_number = 0; set_number < L1_SETS; set_number++)
-            for (int way = 0; way < 4; way++)
+            for (int way = 0; way < L1_NUM_WAYS; way++)
                 if (dut.l1i.valid_array[set_number][way] !== 1'b0 ||
                     dut.l1d.valid_array[set_number][way] !== 1'b0 ||
                     dut.l1d.dirty_array[set_number][way] !== 1'b0 ||
@@ -521,8 +532,9 @@ module tb_memory_subsystem #(
                     int'(dut.l1d.lru_rank[set_number][way]) != way)
                     $fatal(1, "L1 reset valid/dirty/LRU state is incorrect");
         rst_n = 1;
-        $display("tb_memory_subsystem: L1=%0d L2=%0d latencies=%0d/%0d/%0d SEED=%0d RANDOM_ITERS=%0d",
-                 L1_CACHE_SIZE, L2_CACHE_SIZE, L1_LATENCY, L2_LATENCY, DRAM_LATENCY, seed, random_iters);
+        $display("tb_memory_subsystem: L1=%0d L2=%0d ways=L1:%0d/L2:%0d latencies=%0d/%0d/%0d SEED=%0d RANDOM_ITERS=%0d",
+                 L1_CACHE_SIZE, L2_CACHE_SIZE, L1_NUM_WAYS, L2_NUM_WAYS,
+                 L1_LATENCY, L2_LATENCY, DRAM_LATENCY, seed, random_iters);
         directed_tests();
         $display("Subsystem directed tests passed; starting random CPU traffic");
         random_tests();
@@ -536,9 +548,24 @@ module tb_memory_subsystem #(
             mem_aw_pending || mem_w_pending || int'(dut.l1i.state) != 0 || int'(dut.l1d.state) != 0 ||
             int'(dut.l2.state) != 0 || int'(dut.dram.state) != 0)
             $fatal(1, "subsystem unfinished/duplicate transactions or mandatory coverage missing");
+        l1i_misses = i_ar / 16;
+        l1d_misses = d_ar / 16;
+        l2_misses = mem_ar / 16;
+        l1i_miss_rate = (cpu_i_reads == 0) ? 0.0 : 100.0 * $itor(l1i_misses) / $itor(cpu_i_reads);
+        l1d_miss_rate = ((cpu_d_reads + cpu_d_writes) == 0) ? 0.0 :
+                        100.0 * $itor(l1d_misses) / $itor(cpu_d_reads + cpu_d_writes);
+        combined_l1_miss_rate = ((cpu_i_reads + cpu_d_reads + cpu_d_writes) == 0) ? 0.0 :
+                                100.0 * $itor(l1i_misses + l1d_misses) /
+                                $itor(cpu_i_reads + cpu_d_reads + cpu_d_writes);
+        l2_miss_rate = ((l1i_misses + l1d_misses) == 0) ? 0.0 :
+                       100.0 * $itor(l2_misses) / $itor(l1i_misses + l1d_misses);
         $display("Subsystem coverage: CPU I_read/D_read/D_write=%0d/%0d/%0d L1I/L1D_refill_words=%0d/%0d writeback_words=%0d DRAM_read/write=%0d/%0d contention=%0d address_range_checks=%0d",
                  cpu_i_reads, cpu_d_reads, cpu_d_writes, i_ar, d_ar, d_b, mem_ar, mem_b,
                  contention, address_range_checks);
+        $display("MISS_RATE ways=L1:%0d/L2:%0d L1I=%0.4f%% L1D=%0.4f%% combined_L1=%0.4f%% L2=%0.4f%% accesses(I/D)=%0d/%0d misses(I/D/L2)=%0d/%0d/%0d",
+                 L1_NUM_WAYS, L2_NUM_WAYS, l1i_miss_rate, l1d_miss_rate, combined_l1_miss_rate, l2_miss_rate,
+                 cpu_i_reads, cpu_d_reads + cpu_d_writes,
+                 l1i_misses, l1d_misses, l2_misses);
         $display("PASS: tb_memory_subsystem");
         $finish;
     end

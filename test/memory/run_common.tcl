@@ -11,6 +11,9 @@ proc memory_test::usage {} {
   --jobs N                    C++ build parallelism (default 2)
   --l1-cache-size N           L1 bytes per cache (default 65536)
   --cache-size N              L2 bytes (default 262144; alias --l2-cache-size)
+  --num-ways N                Compatibility shorthand: associativity for L1/L2
+  --l1-ways N                 Power-of-two L1I/L1D associativity (default 4)
+  --l2-ways N                 Power-of-two L2 associativity (default 4)
   --l1-latency N              L1 lookup cycles (default 2)
   --l2-latency N              L2 lookup cycles (default 3)
   --dram-latency N            DRAM access cycles (default 4)
@@ -31,7 +34,8 @@ proc memory_test::parse {arguments} {
     set executable verilator
     if {[info exists ::env(VERILATOR)]} {set executable $::env(VERILATOR)}
     set cfg [dict create seeds {1} random-iters 200 jobs 2 l1-cache-size 65536 \
-        cache-size 262144 l1-latency 2 l2-latency 3 dram-latency 4 waves 0 \
+        cache-size 262144 num-ways 4 l1-num-ways 4 l2-num-ways 4 \
+        l1-latency 2 l2-latency 3 dram-latency 4 waves 0 \
         lint-only 0 keep-going 0 dry-run 0 verilator $executable \
         build-dir [file join $directory build]]
     for {set i 0} {$i < [llength $arguments]} {incr i} {
@@ -43,7 +47,8 @@ proc memory_test::parse {arguments} {
             }
             --seed - --seeds - --random-iters - --jobs - --l1-cache-size -
             --cache-size - --l2-cache-size - --l1-latency - --l2-latency -
-            --dram-latency - --build-dir - --verilator {
+            --dram-latency - --num-ways - --l1-ways - --l2-ways -
+            --l1-num-ways - --l2-num-ways - --build-dir - --verilator {
                 incr i
                 if {$i >= [llength $arguments]} {error "Missing value for $arg"}
                 set value [lindex $arguments $i]
@@ -52,19 +57,29 @@ proc memory_test::parse {arguments} {
                     dict set cfg seeds [split $value ,]
                 } else {
                     if {$key == "l2-cache-size"} {set key cache-size}
+                    if {$key == "l1-ways"} {set key l1-num-ways}
+                    if {$key == "l2-ways"} {set key l2-num-ways}
+                    if {$key == "num-ways"} {
+                        dict set cfg l1-num-ways $value
+                        dict set cfg l2-num-ways $value
+                    }
                     dict set cfg $key $value
                 }
             }
             default {error "Unknown option $arg (use --help)"}
         }
     }
-    foreach key {random-iters jobs l1-cache-size cache-size l1-latency l2-latency dram-latency} {
+    foreach key {random-iters jobs l1-cache-size cache-size num-ways l1-num-ways l2-num-ways l1-latency l2-latency dram-latency} {
         set value [dict get $cfg $key]
         if {![string is integer -strict $value] || $value < 0 || $value > 2147483647 ||
             ($value == 0 && $key != "random-iters")} {error "Invalid integer for --$key: $value"}
         dict set cfg $key [expr {$value + 0}]
     }
     if {[dict get $cfg random-iters] > 100000} {error "random-iters must be in 0..100000"}
+    foreach {key label} {l1-num-ways l1-ways l2-num-ways l2-ways} {
+        set ways [dict get $cfg $key]
+        if {$ways < 1 || ($ways & ($ways - 1)) != 0} {error "$label must be a positive power of two"}
+    }
     if {[llength [dict get $cfg seeds]] == 0} {error "At least one seed is required"}
     set seeds {}
     foreach value [dict get $cfg seeds] {
@@ -130,7 +145,9 @@ proc memory_test::run_layer {layer cfg} {
                 [file join $directory controllable_dram.sv] [file join $directory $top.sv]]
         }
         memory_subsystem {
-            lappend command -GL1_CACHE_SIZE=[dict get $cfg l1-cache-size] \
+            lappend command -GL1_NUM_WAYS=[dict get $cfg l1-num-ways] \
+                -GL2_NUM_WAYS=[dict get $cfg l2-num-ways] \
+                -GL1_CACHE_SIZE=[dict get $cfg l1-cache-size] \
                 -GL2_CACHE_SIZE=[dict get $cfg cache-size] -GL1_LATENCY=[dict get $cfg l1-latency] \
                 -GL2_LATENCY=[dict get $cfg l2-latency] -GDRAM_LATENCY=[dict get $cfg dram-latency]
             set sources [list [file join $rtl memory_system.sv] [file join $directory $top.sv]]

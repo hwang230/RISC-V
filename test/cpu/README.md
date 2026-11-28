@@ -26,12 +26,22 @@ The exhaustive 8-bit sweep performs over 1.6 million checks. Each test stops
 with `$fatal` on a mismatch; the runner requires the suite PASS marker to succeed.
 Build products are stored under `test/cpu/build/`.
 
-DIV/REM use a separate 32-stage radix-2 ready/valid pipeline. Its unit bench
-checks signed and unsigned quotient/remainder results at widths 2, 8, 32, and
-64, including sustained requests, tags, output backpressure, reset flushing,
-divide-by-zero, and signed overflow. The core currently waits for a divide
-result before decoding younger instructions; the divider interface is
-parameterized for tags and can be reused by a future out-of-order core.
+The in-order core uses an iterative radix-2 divider and waits for its result
+before decoding younger instructions. The out-of-order core uses a 32-stage
+radix-2 divider pipeline. The divider unit bench checks signed and unsigned
+quotient/remainder results on both implementations at widths 2, 8, 32, and 64,
+including tags, output backpressure, reset flushing, divide-by-zero, and signed
+overflow.
+
+The in-order core uses an iterative radix-2 multiplier for MUL and MAC and
+holds the instruction in execute until its tagged result is ready. It processes
+one multiplier bit per cycle. The out-of-order core uses a three-stage MUL/MAC
+pipeline.
+
+The in-order core normally uses a separate cycle to capture forwarded ALU
+operands in ID/EX. The structural directed bench disables this option to
+exercise same-cycle forwarding. The program tests use the default latched
+operands and compare retirement against the architectural reference.
 
 ## Integrated core tests
 
@@ -83,6 +93,36 @@ physical area or maximum-frequency numbers. Those require synthesis and
 static timing analysis for a target FPGA or standard-cell library. The current
 workspace has Verilator but no Yosys/OpenROAD or vendor synthesis tool.
 
+## Broader IPC benchmark suite
+
+Run the matched workload suite with:
+
+```sh
+python3 test/cpu/run_benchmarks.py
+```
+
+The suite keeps programs 9–11 as anchor workloads and adds mixed integer,
+multiply/divide/MAC, branch-pattern, mixed compute/memory, L1-resident,
+L2-resident, DRAM-streaming, and dependent pointer-chase workloads. The
+measurement markers exclude setup and warmup. Memory footprints target the
+configured 64 KiB L1, 256 KiB L2, and 1 MiB DRAM hierarchy. Every workload is
+run on the in-order core, the scalar OOO design from `codex/ooo-design`, and
+the two-wide OOO design in the current checkout with identical cache geometry
+and latencies. The scalar design is checked out temporarily and removed when
+the runner finishes; `codex/ooo-design` itself is not modified.
+
+The runner writes per-workload cycles, IPC, dynamic instruction mix, cache
+waits, branch misses, and two-wide dispatch/issue/retirement activity to
+`test/cpu/build/benchmarks/benchmark_comparison.csv`. Its JSON summary reports
+the arithmetic mean of per-workload IPC, giving every workload equal weight.
+The result is a controlled RTL simulation comparison, not a substitute for a
+standard software benchmark or silicon performance measurement. Use
+`--help` for cache, DRAM latency, cycle-limit, and output-directory options.
+For a smaller matched run, repeat `--workload` (for example,
+`--workload program9 --workload mixed_integer --workload mixed_m`). The
+full DRAM streaming and pointer-chase runs can take substantially longer than
+the compute workloads because each memory wait cycle is simulated.
+
 IPC is calculated as retired instructions divided by elapsed clock cycles.
 The retirement event is the valid MEM/WB entry, so instruction-cache waits,
 data-cache waits, load-use bubbles, and redirects are included in the cycle
@@ -127,8 +167,9 @@ python3 test/cpu/run_core.py --backend both --suite all
 python3 test/cpu/run_core.py --backend ooo --suite standalone --case ooo_traps_all
 ```
 
-Both implementations expose the same `retire_*` trace: PC, instruction, optional
-register write, optional store and optional synchronous trap with cause and tval.
+Both implementations expose the same lane-zero `retire_*` trace: PC, instruction,
+optional register write, optional store and optional synchronous trap with cause
+and tval. The OOO backend also exposes an ordered lane-two retirement event.
 The shared program scoreboard checks this interface against an independent
 instruction-word reference, checks accepted memory writes separately (including
 wrong-path writes), and compares all final architectural registers and modified
@@ -159,7 +200,8 @@ Each backend writes separate `build/core/inorder/` or `build/core/ooo/` outputs.
 Objects have an OS suffix so a Linux container and macOS do not reuse each
 other's C++ objects. Per-run `*.metrics.json` contains queue and ROB occupancy
 histograms, full cycles, dispatch stalls, operand and execution-unit wait cycles,
-issue counts, writeback contention, recovery cycles and IPC. Histograms include
+issue counts, two-wide dispatch/issue/retirement cycle counts, writeback
+contention, recovery cycles and IPC. Histograms include
 empty/full bins. Operand and unit waits count cycles with at least one affected
 entry in the queue and can overlap other counters. IPC counts nonfaulting
 retired instructions divided by all elapsed cycles; trap trace events are

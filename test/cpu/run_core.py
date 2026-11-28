@@ -48,9 +48,9 @@ def tool(name):
     return explicit or shutil.which(name) or '/usr/local/bin/'+name
 
 
-def build(top,standalone,waves,backend,build_dir,config=None):
+def build(top,standalone,waves,backend,build_dir,config=None,ooo_scalar_baseline=False):
     build_dir.mkdir(parents=True,exist_ok=True)
-    tag=top+('_standalone' if standalone else '_hierarchy')+('_waves' if waves else '')+'_'+sys.platform
+    tag=top+('_standalone' if standalone else '_hierarchy')+('_waves' if waves else '')+('_scalar' if ooo_scalar_baseline else '')+'_'+sys.platform
     obj=build_dir/tag
     # Verilator 5.020's generated --binary main never writes coverage. Use an
     # explicit timing loop and coverage write on every supported version.
@@ -100,7 +100,9 @@ int main(int argc, char** argv) {{
         loop_sizes.extend(max(size//(64*ways),ways) for size,ways in geometries)
         statement_sizes.extend(128*(size//64) for size,_ in geometries)
     cmd += ['--unroll-count',str(max(loop_sizes)),'--unroll-stmts',str(max(statement_sizes))]
-    if backend=='ooo': cmd += ['+define+OOO_BACKEND']
+    if backend=='ooo':
+        cmd += ['+define+OOO_BACKEND']
+        if ooo_scalar_baseline: cmd += ['+define+OOO_SCALAR_BASELINE']
     if config: cmd += [f'-G{name}={value}' for name,value in config.items()]
     if waves: cmd += ['--trace']
     cmd += [ROOT/('src/ooo_core.sv' if backend=='ooo' else 'src/core.sv'),HERE/(top+'.sv'),main]
@@ -152,6 +154,11 @@ def simulate(binary,path,name,args,backend,build_dir,coverage,i_delay=0,d_delay=
          f'+stop_pc={pc}',f'+max_cycles={args.max_cycles}',f'+i_delay={i_delay}',f'+d_delay={d_delay}',f'+jitter={jitter}',
          f'+metrics={metrics_path}']
     _,labels=assemble(path.read_text())
+    if 'measure_start' in labels or 'measure_end' in labels:
+        if 'measure_start' not in labels or 'measure_end' not in labels:
+            raise RuntimeError(f'{path} must define both measure_start and measure_end labels')
+        cmd += [f'+measure_start_pc={labels["measure_start"]}',
+                f'+measure_end_pc={labels["measure_end"]}']
     for label in ('overlap_div','overlap_add','overlap_dep'):
         if label in labels: cmd += [f'+{label}_pc={labels[label]}']
     if backend=='ooo' and 'overlap_div' in labels and i_delay==0 and not name.startswith('real_'):
@@ -179,18 +186,30 @@ def run_backend(args,backend,config):
             if 'PASS: tb_core_directed' not in output: raise RuntimeError('directed test did not pass')
             print(next(line for line in output.splitlines() if line.startswith('PASS: tb_core_directed')))
             coverage.append(cov)
-        binary=build('tb_core_program',True,args.waves,backend,build_dir,config if backend=='ooo' else None)
+        binary=build('tb_core_program',True,args.waves,backend,build_dir,config if backend=='ooo' else None,
+                     args.ooo_scalar_baseline and backend=='ooo')
         for path in generated_programs(build_dir,backend,args.case):
             for i_delay,d_delay,jitter in DELAYS:
                 metrics.append(simulate(binary,path,f'{path.stem}_i{i_delay}_d{d_delay}',args,backend,build_dir,coverage,i_delay,d_delay,jitter))
-    if args.suite in ('all','programs') or args.program:
+    if args.suite in ('all','programs','benchmarks') or args.program:
         memory_config={'L1_CACHE_SIZE':args.l1_size,'L2_CACHE_SIZE':args.l2_size,
                        'L1_NUM_WAYS':args.l1_ways,'L2_NUM_WAYS':args.l2_ways,
                        'L1_LATENCY':args.l1_latency,'L2_LATENCY':args.l2_latency,'DRAM_LATENCY':args.dram_latency}
         if backend=='ooo': memory_config.update(config)
-        binary=build('tb_core_program',False,args.waves,backend,build_dir,memory_config)
-        programs=[args.program.resolve()] if args.program else sorted((ROOT/'assembly_files').glob('*.s'))
+        binary=build('tb_core_program',False,args.waves,backend,build_dir,memory_config,
+                     args.ooo_scalar_baseline and backend=='ooo')
+        if args.program:
+            programs=[args.program.resolve()]
+        elif args.suite=='benchmarks':
+            programs=sorted((HERE/'benchmarks').glob('*.s')) + [ROOT/'assembly_files'/f'program{n}.s' for n in (9,10,11)]
+        else:
+            programs=sorted((ROOT/'assembly_files').glob('*.s'))
         if args.case: programs=[p for p in programs if p.stem==args.case]
+        if args.benchmark_workload:
+            requested=set(args.benchmark_workload)
+            programs=[p for p in programs if p.stem in requested]
+            missing=requested-{p.stem for p in programs}
+            if missing: raise RuntimeError('unknown benchmark workload(s): '+', '.join(sorted(missing)))
         if not programs and not args.case: raise RuntimeError('no assembly_files/*.s sources found')
         for path in programs: metrics.append(simulate(binary,path,'real_'+path.stem,args,backend,build_dir,coverage))
     write_csv(build_dir/'ipc.csv',metrics)
@@ -363,9 +382,12 @@ def main():
     global BUILD_ROOT
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend',choices=['inorder','ooo','both'],default='inorder')
-    parser.add_argument('--suite',choices=['all','standalone','programs'],default='all')
+    parser.add_argument('--suite',choices=['all','standalone','programs','benchmarks'],default='all')
+    parser.add_argument('--ooo-scalar-baseline',action='store_true',help='compile OOO backend for scalar retire ports (comparison branch compatibility)')
     parser.add_argument('--program',type=Path)
     parser.add_argument('--case',help='run one generated case or assembly program by stem')
+    parser.add_argument('--benchmark-workload',action='append',
+                        help='select benchmark-suite workload(s); repeat for several')
     parser.add_argument('--stop')
     parser.add_argument('--waves',action='store_true')
     parser.add_argument('--sweep',action='store_true',help='after correctness, sweep IQ, ROB and physical-register capacities')
